@@ -1,12 +1,13 @@
 """
 Functions for explaining classifiers that use Image data.
 """
-import copy
+import copy, math
 from functools import partial
 
 import numpy as np
 import sklearn
 from sklearn.utils import check_random_state
+from scipy.special import binom
 from skimage.color import gray2rgb
 from tqdm.auto import tqdm
 
@@ -132,6 +133,7 @@ class LimeImageExplainer(object):
                          batch_size=10,
                          segmentation_fn=None,
                          distance_metric='cosine',
+                         use_stratification=False,
                          model_regressor=None,
                          random_seed=None,
                          progress_bar=True):
@@ -158,6 +160,12 @@ class LimeImageExplainer(object):
             num_samples: size of the neighborhood to learn the linear model
             batch_size: batch size for model predictions
             distance_metric: the distance metric to use for weights.
+            use_stratification: if True, generate the neighborhood with the
+                stratified sampling of Rashid et al., "Using Stratified
+                Sampling to Improve LIME Image Explanations" (AAAI-24):
+                every number of preserved superpixels is equally likely and
+                sample weights are corrected by adjustment factors. If False
+                (default), use the original Monte Carlo sampling of LIME.
             model_regressor: sklearn regressor to use in explanation. Defaults
             to Ridge regression in LimeBase. Must have model_regressor.coef_
             and 'sample_weight' as a parameter to model_regressor.fit()
@@ -195,10 +203,11 @@ class LimeImageExplainer(object):
 
         top = labels
 
-        data, labels = self.data_labels(image, fudged_image, segments,
-                                        classifier_fn, num_samples,
-                                        batch_size=batch_size,
-                                        progress_bar=progress_bar)
+        data, labels, weight_adjustments = self.data_labels(image, fudged_image, segments,
+                                                            classifier_fn, num_samples,
+                                                            batch_size=batch_size,
+                                                            use_stratification=use_stratification,
+                                                            progress_bar=progress_bar)
 
         distances = sklearn.metrics.pairwise_distances(
             data,
@@ -218,6 +227,7 @@ class LimeImageExplainer(object):
              ret_exp.local_pred[label]) = self.base.explain_instance_with_data(
                 data, labels, distances, label, num_features,
                 model_regressor=model_regressor,
+                weight_adjustments=weight_adjustments,
                 feature_selection=self.feature_selection)
         return ret_exp
 
@@ -228,6 +238,7 @@ class LimeImageExplainer(object):
                     classifier_fn,
                     num_samples,
                     batch_size=10,
+                    use_stratification=False,
                     progress_bar=True):
         """Generates images and predictions in the neighborhood of this image.
 
@@ -240,18 +251,35 @@ class LimeImageExplainer(object):
                 matrix of prediction probabilities
             num_samples: size of the neighborhood to learn the linear model
             batch_size: classifier_fn will be called on batches of this size.
+            use_stratification: if True, draw each mask from B(q) with
+                q ~ Uniform(0, 1) (stratified sampling) instead of B(0.5).
             progress_bar: if True, show tqdm progress bar.
 
         Returns:
-            A tuple (data, labels), where:
-                data: dense num_samples * num_superpixels
-                labels: prediction probabilities matrix
+            A tuple ``(data, labels, weight_adjustments)``. ``data`` is a dense
+            num_samples x num_superpixels binary mask matrix whose first row
+            is always the unmasked image. ``labels`` is the matrix of
+            prediction probabilities. ``weight_adjustments`` holds the
+            per-sample factors ``(k + 1) * binom(k, sum(x)) / 2**k`` when
+            ``use_stratification`` is True (1 for the first row), and is
+            None otherwise.
         """
         n_features = np.unique(segments).shape[0]
-        data = self.random_state.randint(0, 2, num_samples * n_features)\
-            .reshape((num_samples, n_features))
+        if use_stratification:
+            data = np.ones([num_samples, n_features], dtype=bool)
+            weight_adjustments = np.zeros(num_samples, dtype=np.float64)
+            for i in range(1, num_samples):
+                q = self.random_state.uniform(0, 1)
+                data[i,:] = self.random_state.rand(n_features) < q
+                weight_adjustments[i] = (binom(n_features, np.sum(data[i,:])) 
+                                         / (2 ** n_features)) * (n_features + 1)
+            weight_adjustments[0] = 1
+        else:
+            data = self.random_state.randint(0, 2, num_samples * n_features)\
+                .reshape((num_samples, n_features))
+            data[0, :] = 1
+            weight_adjustments = None
         labels = []
-        data[0, :] = 1
         imgs = []
         rows = tqdm(data) if progress_bar else data
         for row in rows:
@@ -269,4 +297,4 @@ class LimeImageExplainer(object):
         if len(imgs) > 0:
             preds = classifier_fn(np.array(imgs))
             labels.extend(preds)
-        return data, np.array(labels)
+        return data, np.array(labels), weight_adjustments
