@@ -182,10 +182,11 @@ class LimeImageExplainer(object):
                                                     max_dist=200, ratio=0.2,
                                                     random_seed=random_seed)
         segments = segmentation_fn(image)
+        segment_ids = np.unique(segments)
 
         fudged_image = image.copy()
         if hide_color is None:
-            for x in np.unique(segments):
+            for x in segment_ids:
                 fudged_image[segments == x] = (
                     np.mean(image[segments == x][:, 0]),
                     np.mean(image[segments == x][:, 1]),
@@ -213,12 +214,14 @@ class LimeImageExplainer(object):
             ret_exp.top_labels.reverse()
         for label in top:
             (ret_exp.intercept[label],
-             ret_exp.local_exp[label],
+             local_exp,
              ret_exp.score[label],
              ret_exp.local_pred[label]) = self.base.explain_instance_with_data(
                 data, labels, distances, label, num_features,
                 model_regressor=model_regressor,
                 feature_selection=self.feature_selection)
+            ret_exp.local_exp[label] = [
+                (segment_ids[column], weight) for column, weight in local_exp]
         return ret_exp
 
     def data_labels(self,
@@ -244,10 +247,13 @@ class LimeImageExplainer(object):
 
         Returns:
             A tuple (data, labels), where:
-                data: dense num_samples * num_superpixels
+                data: dense num_samples * num_superpixels, with columns in
+                    sorted order of the segment labels
                 labels: prediction probabilities matrix
         """
-        n_features = np.unique(segments).shape[0]
+        segment_ids, columns = np.unique(segments, return_inverse=True)
+        columns = columns.reshape(segments.shape)
+        n_features = len(segment_ids)
         data = self.random_state.randint(0, 2, num_samples * n_features)\
             .reshape((num_samples, n_features))
         labels = []
@@ -256,10 +262,7 @@ class LimeImageExplainer(object):
         rows = tqdm(data) if progress_bar else data
         for row in rows:
             temp = copy.deepcopy(image)
-            zeros = np.where(row == 0)[0]
-            mask = np.zeros(segments.shape).astype(bool)
-            for z in zeros:
-                mask[segments == z] = True
+            mask = row[columns] == 0
             temp[mask] = fudged_image[mask]
             imgs.append(temp)
             if len(imgs) == batch_size:
